@@ -35,7 +35,13 @@ const RUCOIN_TOKEN_ID   = "rucoin-rupdud143143";
 const FEE_PER_POINT_USD = 0.001;
 const TASK_FEE_ACTIONS  = new Set(["water", "harvest", "plant", "startmach", "claimmach", "claimseedrwd"]);
 const MACHINE_COOLDOWN_MS = 6 * 60 * 60 * 1000;
-const MACHINES_ENABLED = true; // TEMP: machine claim/reload disabled — flip back to true to re-enable
+let economy = null; // live compost/machine economics, refreshed at the start of every run
+
+// ─── Override blockers (default: everything allowed) ───────────────────────
+// Flip one to true to stop the bot doing that thing — e.g. to sell plots, save compost or save WAX.
+const BLOCK_PLANT         = false; // no planting AND no staking of new plot NFTs (they stay in the bag to sell/transfer); harvest/water still run
+const BLOCK_MACHINE_START = false; // no machine load (deposits) and no machine start; finished runs are still claimed
+const BLOCK_NFT_PURCHASES = false; // no AtomicMarket compost buying (saves WAX)
 const ENERGY_COST = { water: 2, harvest: 2, plant: 2, claimmach: 100 };
 const CINDER_PER_ENERGY = 2;
 const UINT64_FIELDS = new Set(["plot_asset_id", "slot_index", "machine_id", "seed_batch_id", "recipe_id", "batch_size", "seed_tpl_id"]);
@@ -80,21 +86,36 @@ const ECO_BLEND_TOMATOE_QTY = "323000.00000000 TOMATOE";
 const ATOMIC_API = "https://wax.api.atomicassets.io";
 const COMPOST_BUYER_ENABLED = true;
 const COMPOST_BUYER_DRY_RUN = process.env.COMPOST_BUY_DRY_RUN === "1"; // log only, don't buy
-// Your max price is set in TOMATOE and converted to WAX at the live rate each run,
-// then rounded UP to the nearest 5 WAX (85,000 TOMATOE ≈ 14.85 WAX → 15 WAX).
+// Max price per compost NFT comes from the machine / eco-crate economics (mirrors the
+// "For MaestroBeatz" spreadsheet), recomputed from live Alcor prices every run:
+//   avg compost cost  = machine run cost ÷ expected yield (1/2/3 compost at 70/25/5%)
+//   eco crate compost = (3.4M TOMATOE in WAX) ÷ 30 spare compost (10 of the 40 go with its seeds)
+//   per-compost limit = min(avg, eco crate), rounded UP to the next whole WAX
+//   Compost Bag max   = per-compost limit
+//   Eco Compost max   = 10 × per-compost limit + compost-blend fee (71,000 TOMATOE + 7,100 BANANAZ), rounded up
+// Machines are only restarted while avg compost cost <= eco crate compost price.
 const COMPOST_BUY_RULES = [
-  // tomatoeCost = what one NFT is "worth" in TOMATOE; maxPerRun caps NFTs bought per run
-  { label: "Compost Bag", templateId: 904726, tomatoeCost: 85000,  maxPerRun: 20 },
-  { label: "Eco Compost", templateId: 900863, tomatoeCost: 850000, maxPerRun: 20 },
+  // maxWaxKey = which computed limit applies; maxPerRun caps NFTs bought per run
+  { label: "Compost Bag", templateId: 904726, maxWaxKey: "bagMax",        maxPerRun: 20 },
+  { label: "Eco Compost", templateId: 900863, maxWaxKey: "ecoCompostMax", maxPerRun: 20 },
 ];
-const COMPOST_MAX_ROUND_WAX = 5; // round the WAX maximum up to the nearest multiple of this
-// TOMATOE/WAX rate source. If you know the Alcor swap pool id for WAX/TOMATOE, set
-// it here (same method as the CINDER/TRASH pools). Otherwise the rate is derived
-// from Alcor's token USD prices (TOMATOE_TOKEN_ID vs WAX_TOKEN_ID).
-const TOMATOE_POOL_ID  = null;
-const ALCOR_POOLS_API  = "https://wax.alcor.exchange/api/v2/swap/pools";
-const TOMATOE_TOKEN_ID = "tomatoe-maestrobeatz";
-const WAX_TOKEN_ID     = "wax-eosio.token";
+const ALCOR_POOLS_API = "https://wax.alcor.exchange/api/v2/swap/pools";
+// Alcor swap pools (same ones the spreadsheet reads). `side` = which price field is
+// "WAX per token" if the pool's token symbols can't be read (matches the spreadsheet).
+const POOLS = {
+  CINDER:  { id: 4822, side: "A" },
+  TOMATOE: { id: 3271, side: "B" },
+  BANANAZ: { id: 4146, side: "B" },
+};
+const MACHINE_CINDER_PER_RUN  = 50;      // 100 energy ≈ 50 CINDER
+const MACHINE_FEE_TOMATOE     = 10000;
+const MACHINE_FEE_BANANAZ     = 10000;
+const MACHINE_YIELD_ODDS      = [[1, 0.70], [2, 0.25], [3, 0.05]]; // [compost, probability]
+const ECO_CRATE_TOMATOE       = 3400000;
+const ECO_CRATE_SPARE_COMPOST = 30;      // 40 compost per crate, 10 stay with its own seeds
+const COMPOST_PER_ECO_COMPOST = 10;
+const COMPOST_BLEND_FEE_TOMATOE = 71000;
+const COMPOST_BLEND_FEE_BANANAZ = 7100;
 const COMPOST_BUY_WAX_RESERVE = 0; // WAX to always leave in the wallet
 
 const WAX_ACCOUNT = process.env.WAX_ACCOUNT;
@@ -279,6 +300,7 @@ function resolveCompost(pendingActions, plotLabel) {
 }
 
 function queuePlantActions(item, pendingActions) {
+  if (BLOCK_PLANT) return; // override: planting blocked
   const plotLabel = `${item.plot_name} slot ${item.index}`;
 
   // Try in-game seeds first
@@ -423,19 +445,19 @@ function buildStakeCompostActions(availableCompost, needed) {
 
 // Compost vs seeds: compare in-game compost to total seed stock (in-game seeds +
 // bag seed NFTs + seeds still inside unopened bag crates).
-//  • compost > seeds  → surplus: compost-bag → eco compost blends and
+//  • compost >= seeds → covered: compost-bag → eco compost blends and
 //                       eco compost → plot blends are enabled.
-//  • otherwise        → shortfall: blends stay off; stake just enough bag compost
+//  • compost < seeds  → shortfall: blends stay off; stake just enough bag compost
 //                       NFTs to cover the seeds. NFTs already staked during planting
 //                       (indices < _bagCompostIdx) count toward the shortfall.
 function buildCompostPlanActions(availableCompost) {
   const totalSeeds = seedArray.length + bagSeedArray.length + seedsInBagCrates();
-  if (compostBalance > totalSeeds) {
-    console.log(`ℹ️ In-game compost (${compostBalance}) > total seeds (${totalSeeds}) — compost/eco blending enabled.`);
+  if (compostBalance >= totalSeeds) {
+    console.log(`ℹ️ In-game compost (${compostBalance}) >= total seeds (${totalSeeds}) — compost/eco blending enabled.`);
     return [...buildCompostBlendActions(availableCompost), ...buildEcoBlendActions(availableCompost)];
   }
   const needed = totalSeeds - compostBalance - _stakedPoints;
-  console.log(`ℹ️ In-game compost (${compostBalance}) <= total seeds (${totalSeeds}) — blending off, staking up to ${Math.max(0, needed)} compost NFT(s) (${availableCompost.length} available).`);
+  console.log(`ℹ️ In-game compost (${compostBalance}) < total seeds (${totalSeeds}) — blending off, staking up to ${Math.max(0, needed)} compost NFT(s) (${availableCompost.length} available).`);
   return buildStakeCompostActions(availableCompost, needed);
 }
 
@@ -446,6 +468,24 @@ function buildStakePlotActions() {
     _label: `🗺️ Stake plot NFT (${p.asset_id})`
   }));
 }
+
+// Stake every bag plot NFT, then plant a seed in it right away (nothing is staked or planted when BLOCK_PLANT is on) — once the
+// stake action runs the plot is in-game, so the plant can ride in the same transaction.
+// Slot numbering follows the existing plots (lowest slot index in use, default 0).
+// Runs BEFORE the compost plan so seeds/compost used here aren't double-counted.
+function queueStakePlotAndPlant(pendingActions) {
+  if (BLOCK_PLANT) return; // override: new plots stay in the bag (so they can be sold or transferred)
+  const base = farmSlots.length ? Math.min(...farmSlots.map(s => Number(s.index))) : 0;
+  buildStakePlotActions().forEach(stake => {
+    pendingActions.push(stake);
+    const assetId = stake.data.asset_ids[0];
+    queuePlantActions(
+      { plot_name: `New plot ${assetId}`, plot_asset_id: assetId, index: base },
+      pendingActions
+    );
+  });
+}
+
 
 function buildMaximizeTransfer(fromEnergy, maxEnergy, cinderBudget, isFinal) {
   if (fromEnergy >= maxEnergy || cinderBudget <= 0) return null;
@@ -583,61 +623,72 @@ const sendPurchase = picks => session.transact(
   { broadcast: true }
 );
 
-// TOMATOE per 1 WAX, from the Alcor pool if TOMATOE_POOL_ID is set, else from
-// token USD prices. Returns null if no sane rate could be found.
 async function alcorJson(url) {
   try { const r = await fetch(url); return await r.json(); }
   catch { return await proxyFetchJson(url); } // same fallback path as the reference tool
 }
-async function fetchTomatoePerWax() {
-  try {
-    if (TOMATOE_POOL_ID) {
-      const pool = await alcorJson(`${ALCOR_POOLS_API}/${TOMATOE_POOL_ID}`);
-      if (typeof pool.priceA === "number" && typeof pool.priceB === "number") {
-        // priceA = price of token A in token B; priceB = the inverse. Work out which side is TOMATOE.
-        const symA = String(pool.tokenA?.symbol ?? "").toUpperCase();
-        const symB = String(pool.tokenB?.symbol ?? "").toUpperCase();
-        let waxPerTomatoe = null;
-        if (symA === "TOMATOE" && symB === "WAX") waxPerTomatoe = pool.priceA;
-        else if (symB === "TOMATOE" && symA === "WAX") waxPerTomatoe = pool.priceB;
-        if (waxPerTomatoe > 0) return 1 / waxPerTomatoe;
-        console.log("   ⚠️ Couldn't tell which side of the pool is TOMATOE — falling back to token prices.");
-      }
-    }
-    const [tom, wax] = await Promise.all([
-      alcorJson(`https://wax.alcor.exchange/api/v2/tokens/${TOMATOE_TOKEN_ID}`),
-      alcorJson(`https://wax.alcor.exchange/api/v2/tokens/${WAX_TOKEN_ID}`),
-    ]);
-    const usd = d => (typeof d.safe_usd_price === "number" && d.safe_usd_price > 0) ? d.safe_usd_price : d.usd_price;
-    const tomUsd = usd(tom), waxUsd = usd(wax);
-    if (!(tomUsd > 0) || !(waxUsd > 0)) return null;
-    return waxUsd / tomUsd;
-  } catch { return null; }
+
+// WAX per 1 `symbol`, from its Alcor pool. priceA = price of token A in token B and
+// priceB is the inverse, so which one we want depends on the pool's token order.
+async function fetchWaxPer(symbol) {
+  const { id, side } = POOLS[symbol];
+  const pool = await alcorJson(`${ALCOR_POOLS_API}/${id}`);
+  const a = Number(pool.priceA), b = Number(pool.priceB);
+  const symA = String(pool.tokenA?.symbol ?? "").toUpperCase();
+  const symB = String(pool.tokenB?.symbol ?? "").toUpperCase();
+  let v;
+  if (symA === symbol && symB === "WAX") v = a;
+  else if (symB === symbol && symA === "WAX") v = b;
+  else v = side === "A" ? a : b;
+  return v > 0 ? v : null;
 }
 
-// Highest WAX price for an NFT worth `tomatoeCost` TOMATOE, rounded up to the next 5 WAX.
-const maxWaxFor = (tomatoeCost, tomatoePerWax) =>
-  Math.ceil((tomatoeCost / tomatoePerWax) / COMPOST_MAX_ROUND_WAX - 1e-9) * COMPOST_MAX_ROUND_WAX;
+const ceilWhole = x => Math.ceil(x - 1e-9);
+
+// Live economics; null if any price is missing (callers then skip machines + buying).
+async function fetchEconomy() {
+  try {
+    const [waxPerCinder, waxPerTomatoe, waxPerBananaz] =
+      await Promise.all([fetchWaxPer("CINDER"), fetchWaxPer("TOMATOE"), fetchWaxPer("BANANAZ")]);
+    if (!waxPerCinder || !waxPerTomatoe || !waxPerBananaz) return null;
+
+    const runCostWax = MACHINE_CINDER_PER_RUN * waxPerCinder
+      + MACHINE_FEE_TOMATOE * waxPerTomatoe + MACHINE_FEE_BANANAZ * waxPerBananaz;
+    const expectedYield = MACHINE_YIELD_ODDS.reduce((s, [n, p]) => s + n * p, 0);
+    const avgCompostCost = runCostWax / expectedYield;
+    const ecoCrateCompost = (ECO_CRATE_TOMATOE * waxPerTomatoe) / ECO_CRATE_SPARE_COMPOST;
+    const perCompostMax = ceilWhole(Math.min(avgCompostCost, ecoCrateCompost));
+    const blendFeeWax = COMPOST_BLEND_FEE_TOMATOE * waxPerTomatoe + COMPOST_BLEND_FEE_BANANAZ * waxPerBananaz;
+    return {
+      avgCompostCost, ecoCrateCompost, runCostWax,
+      machinesEconomical: avgCompostCost <= ecoCrateCompost,
+      bagMax: perCompostMax,
+      ecoCompostMax: ceilWhole(COMPOST_PER_ECO_COMPOST * perCompostMax + blendFeeWax),
+    };
+  } catch { return null; }
+}
+const describeEconomy = e => e
+  ? `avg compost ${e.avgCompostCost.toFixed(2)} WAX vs eco-crate compost ${e.ecoCrateCompost.toFixed(2)} WAX → machines ${e.machinesEconomical ? "ON" : "OFF"}; buy limits: bag ${e.bagMax} WAX, eco compost ${e.ecoCompostMax} WAX`
+  : "token prices unavailable";
 
 async function runCompostBuyer() {
   if (!COMPOST_BUYER_ENABLED) return;
+  if (BLOCK_NFT_PURCHASES) { console.log("⏸️ Compost buyer blocked (BLOCK_NFT_PURCHASES = true)."); return; }
   let waxBalance = (await fetchWaxBalance()) - COMPOST_BUY_WAX_RESERVE;
   let budget = BigInt(Math.floor(Math.max(0, waxBalance) * 1e8));
   console.log(`🛒 Compost buyer: ${waxBalance.toFixed(4)} WAX spendable${COMPOST_BUYER_DRY_RUN ? " (DRY RUN)" : ""}.`);
 
-  const tomatoePerWax = await fetchTomatoePerWax();
-  if (!tomatoePerWax) { console.log("   ⚠️ Couldn't get the TOMATOE/WAX rate — skipping the compost buyer this run."); return; }
-  console.log(`   Rate: ${tomatoePerWax.toFixed(0)} TOMATOE per WAX.`);
+  if (!economy) { console.log("   ⚠️ Couldn't get token prices — skipping the compost buyer this run."); return; }
 
   const picks = [];
   for (const rule of COMPOST_BUY_RULES) {
     await sleep(300);
-    rule.maxWax = maxWaxFor(rule.tomatoeCost, tomatoePerWax);
+    rule.maxWax = economy[rule.maxWaxKey];
     const maxUnits = BigInt(Math.round(rule.maxWax * 1e8));
     const listings = (await fetchCompostListings(rule.templateId))
       .filter(l => l.units <= maxUnits) // already sorted cheapest-first by the API
       .slice(0, rule.maxPerRun);
-    console.log(`   ${rule.label} (tpl ${rule.templateId}): ${listings.length} listing(s) at <= ${rule.maxWax} WAX (${rule.tomatoeCost.toLocaleString()} TOMATOE).`);
+    console.log(`   ${rule.label} (tpl ${rule.templateId}): ${listings.length} listing(s) at <= ${rule.maxWax} WAX.`);
     for (const l of listings) {
       if (l.units > budget) { console.log(`   ⚠️ Out of WAX — skipping the rest of ${rule.label}.`); break; }
       budget -= l.units;
@@ -664,6 +715,10 @@ async function runCompostBuyer() {
 }
 
 async function main() {
+  const activeBlocks = Object.entries({ BLOCK_PLANT, BLOCK_MACHINE_START, BLOCK_NFT_PURCHASES }).filter(([, v]) => v).map(([k]) => k);
+  if (activeBlocks.length) console.log(`🚧 Overrides active: ${activeBlocks.join(", ")}`);
+  economy = await fetchEconomy();
+  console.log(`💱 Economy: ${describeEconomy(economy)}.`);
   try { await runCompostBuyer(); }
   catch (e) { console.log(`⚠️ Compost buyer skipped: ${e.message || e}`); }
 
@@ -739,6 +794,9 @@ async function main() {
     }
   });
 
+  // New plots: stake each bag plot NFT and plant a seed in it in the same transaction.
+  queueStakePlotAndPlant(pendingActions);
+
   // Crafting mechanics: buy packs, open packs, blend compost, stake plots.
   // Compost NFTs already claimed for plot staking above (indices < _bagCompostIdx)
   // are excluded so blends never compete with planting for the same NFT.
@@ -747,19 +805,22 @@ async function main() {
   pendingActions.push(...buildOpenPackActions());
   pendingActions.push(...buildOpenSeedActions());
   pendingActions.push(...buildCompostPlanActions(availableCompost));
-  pendingActions.push(...buildStakePlotActions());
 
-  if (MACHINES_ENABLED) {
-    (machineData?.machines || []).forEach(machine => {
-      if (!isMachineClaimable(machine)) return;
-      const machineId = machine.machine_id;
-      const recipeId  = machine.current_recipe_id || 1;
-      pendingActions.push({ account: CONTRACT, name: "claimmach", data: { user: actor(), machine_id: Number(machineId) }, _label: `📦 Claim machine ${machineId}` });
-      pendingActions.push({ account: MAESTRO_CTR, name: "transfer", data: { from: actor(), to: CONTRACT, quantity: "10000.00000000 TOMATOE", memo: `recipe:machine:${machineId}:${recipeId}` }, _label: "🍅 Deposit 10k TOMATOE" });
-      pendingActions.push({ account: MAESTRO_CTR, name: "transfer", data: { from: actor(), to: CONTRACT, quantity: "10000.00000000 BANANAZ", memo: `recipe:machine:${machineId}:${recipeId}` }, _label: "🍌 Deposit 10k BANANAZ" });
-      pendingActions.push({ account: CONTRACT, name: "startmach", data: { user: actor(), machine_id: Number(machineId), recipe_id: Number(recipeId), batch_size: 1 }, _label: `▶️ Start machine ${machineId}` });
-    });
-  }
+  // Machines: finished runs are always claimed; a machine is only RESTARTED while the
+  // average compost cost is <= the eco-crate compost price (and prices are known).
+  const restartMachines = !BLOCK_MACHINE_START && !!economy?.machinesEconomical;
+  if (BLOCK_MACHINE_START) console.log("⏸️ Machine load/start blocked (BLOCK_MACHINE_START = true) — claiming finished runs only.");
+  else if (!restartMachines) console.log(`ℹ️ Machines not restarted — ${describeEconomy(economy)}.`);
+  (machineData?.machines || []).forEach(machine => {
+    if (!isMachineClaimable(machine)) return;
+    const machineId = machine.machine_id;
+    const recipeId  = machine.current_recipe_id || 1;
+    pendingActions.push({ account: CONTRACT, name: "claimmach", data: { user: actor(), machine_id: Number(machineId) }, _label: `📦 Claim machine ${machineId}` });
+    if (!restartMachines) return;
+    pendingActions.push({ account: MAESTRO_CTR, name: "transfer", data: { from: actor(), to: CONTRACT, quantity: "10000.00000000 TOMATOE", memo: `recipe:machine:${machineId}:${recipeId}` }, _label: "🍅 Deposit 10k TOMATOE" });
+    pendingActions.push({ account: MAESTRO_CTR, name: "transfer", data: { from: actor(), to: CONTRACT, quantity: "10000.00000000 BANANAZ", memo: `recipe:machine:${machineId}:${recipeId}` }, _label: "🍌 Deposit 10k BANANAZ" });
+    pendingActions.push({ account: CONTRACT, name: "startmach", data: { user: actor(), machine_id: Number(machineId), recipe_id: Number(recipeId), batch_size: 1 }, _label: `▶️ Start machine ${machineId}` });
+  });
 
   if (hasHarvestAction) {
     pendingActions.push({ account: CONTRACT, name: "claimseedrwd", data: { owner: actor() }, _label: "🌱 Claim Seed Reward" });
