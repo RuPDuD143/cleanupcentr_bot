@@ -473,7 +473,7 @@ function buildStakePlotActions() {
 // stake action runs the plot is in-game, so the plant can ride in the same transaction.
 // Slot numbering follows the existing plots (lowest slot index in use, default 0).
 // Runs BEFORE the compost plan so seeds/compost used here aren't double-counted.
-function queueStakePlotAndPlant(pendingActions) {
+function queueStakePlotAndPlant(pendingActions, farmSlots) {
   if (BLOCK_PLANT) return; // override: new plots stay in the bag (so they can be sold or transferred)
   const base = farmSlots.length ? Math.min(...farmSlots.map(s => Number(s.index))) : 0;
   buildStakePlotActions().forEach(stake => {
@@ -795,7 +795,7 @@ async function main() {
   });
 
   // New plots: stake each bag plot NFT and plant a seed in it in the same transaction.
-  queueStakePlotAndPlant(pendingActions);
+  queueStakePlotAndPlant(pendingActions, farmSlots);
 
   // Crafting mechanics: buy packs, open packs, blend compost, stake plots.
   // Compost NFTs already claimed for plot staking above (indices < _bagCompostIdx)
