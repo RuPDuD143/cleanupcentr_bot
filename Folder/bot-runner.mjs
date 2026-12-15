@@ -313,6 +313,12 @@ function queuePlantActions(item, pendingActions) {
       data: { owner: actor(), plot_asset_id: item.plot_asset_id, slot_index: item.index, seed_tpl_id: seed.seed_tpl_id, seed_batch_id: Number(seed.seed_asset_id) },
       _label: `🌱 Plant (tpl ${seed.seed_tpl_id}) — ${plotLabel}`
     });
+    // Water right after planting (this variant only)
+    pendingActions.push({
+      account: CONTRACT, name: "water",
+      data: { owner: actor(), plot_asset_id: item.plot_asset_id, slot_index: item.index },
+      _label: `💧 Water (after plant) — ${plotLabel}`
+    });
     return;
   }
   // No in-game seeds available for this slot — bag seed NFTs are opened
@@ -469,6 +475,7 @@ function buildStakePlotActions() {
   }));
 }
 
+// (water-after-plant variant)
 // Stake every bag plot NFT, then plant a seed in it right away (nothing is staked or planted when BLOCK_PLANT is on) — once the
 // stake action runs the plot is in-game, so the plant can ride in the same transaction.
 // Slot numbering follows the existing plots (lowest slot index in use, default 0).
